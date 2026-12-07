@@ -1,6 +1,6 @@
 // Optional Vercel server API. Set DATA4LIBRARY_API_KEY in Vercel environment variables.
 // For GitHub Pages frontend set ALLOWED_ORIGIN to its origin (e.g. https://username.github.io).
-const allowed={libSrch:['region','pageNo','pageSize'],srchBooks:['title','isbn13','pageNo','pageSize'],bookExist:['libCode','isbn13'],srchDtlList:['isbn13','loaninfoYN']};
+const allowed={libSrch:['region','pageNo','pageSize'],srchBooks:['title','keyword','isbn13','pageNo','pageSize'],bookExist:['libCode','isbn13'],srchDtlList:['isbn13','loaninfoYN']};
 module.exports=async function handler(req,res){
  const origin=req.headers.origin, permitted=process.env.ALLOWED_ORIGIN;
  if(permitted&&origin===permitted){res.setHeader('Access-Control-Allow-Origin',permitted);res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Methods','GET, OPTIONS');}
