@@ -1,30 +1,23 @@
-// V9: existing Vercel environment variables are unchanged.
-const allowed={libSrch:['region','pageNo','pageSize'],srchBooks:['title','keyword','isbn13','pageNo','pageSize'],bookExist:['libCode','isbn13'],srchDtlList:['isbn13','loaninfoYN'],itemSrch:['type','libCode','isbn13','pageNo','pageSize']};
-module.exports=async function handler(req,res){
- const origin=req.headers.origin, permitted=process.env.ALLOWED_ORIGIN;
- if(permitted&&origin===permitted){res.setHeader('Access-Control-Allow-Origin',permitted);res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Methods','GET, OPTIONS');}
- res.setHeader('Cache-Control','no-store');
- if(req.method==='OPTIONS')return res.status(204).end();
- if(req.method!=='GET')return res.status(405).json({error:'GET only'});
- if(permitted&&origin&&origin!==permitted)return res.status(403).json({error:'허용되지 않은 출처'});
- const op=String(req.query.op||'');if(!Object.hasOwn(allowed,op))return res.status(400).json({error:'지원하지 않는 조회'});
- const key=process.env.DATA4LIBRARY_API_KEY;if(!key)return res.status(503).json({error:'서버 API 키 설정 필요'});
- const u=new URL('https://data4library.kr/api/'+op);u.searchParams.set('authKey',key);u.searchParams.set('format','json');
- for(const k of allowed[op]){let v=req.query[k];if(v==null)continue;if(typeof v!=='string'||v.length>250)return res.status(400).json({error:'잘못된 요청값'});if(k==='pageSize'&&(!/^\d+$/.test(v)||+v<1||+v>100))return res.status(400).json({error:'pageSize 범위 오류'});if(k==='isbn13'&&!/^\d{13}$/.test(v))return res.status(400).json({error:'ISBN 오류'});u.searchParams.set(k,v);}
- if(['itemSrch','bookExist'].includes(op)&&(!/^\d{1,12}$/.test(u.searchParams.get('libCode')||'')||!/^\d{13}$/.test(u.searchParams.get('isbn13')||'')))return res.status(400).json({error:'도서관 코드와 ISBN 필요'});
- if(op==='itemSrch')u.searchParams.set('type','ALL');
- const deadline=Date.now()+12500;let last={status:502,error:'정보나루 연결 오류'};
- for(let attempt=0;attempt<2;attempt++){
-  const remaining=deadline-Date.now();if(remaining<500)break;
-  try{
-   const r=await fetch(u,{signal:AbortSignal.timeout(Math.min(attempt===0?8000:remaining,remaining))});
-   if(r.ok){try{const j=await r.json();return res.status(200).json(j)}catch{last={status:502,error:'정보나루 응답 형식 오류'};}}
-   else if(r.status===429){return res.status(429).json({error:'정보나루 요청 한도 또는 호출 빈도 제한 · 잠시 후 재조회'});}
-   else if([401,403].includes(r.status)){return res.status(502).json({error:'정보나루 인증 또는 조회 권한 오류 ('+r.status+')'});}
-   else if(r.status>=500){last={status:502,error:'정보나루 서버 응답 오류 ('+r.status+') · 잠시 후 재조회'};}
-   else{return res.status(502).json({error:'정보나루 조회 요청 거절 ('+r.status+')'});}
-  }catch(e){last=e.name==='TimeoutError'||e.name==='AbortError'?{status:504,error:'정보나루 응답 시간 초과 · 잠시 후 재조회'}:{status:502,error:'정보나루 연결 오류 · 잠시 후 재조회'};}
-  if(attempt===0&&deadline-Date.now()>800)await new Promise(r=>setTimeout(r,350));
- }
- console.warn('Data4Library lookup failed',op,last.status);return res.status(last.status).json({error:last.error});
-};
+// Onmaru V10 — public read-only proxy. Node 20+; no npm dependencies.
+const crypto=require('node:crypto');
+const OPS={libSrch:['region','pageNo','pageSize'],bookExist:['libCode','isbn13'],itemSrch:['type','libCode','isbn13','pageNo','pageSize']};
+const mem=new Map(),flight=new Map();
+const LIMIT_LUA=`local a=tonumber(redis.call('GET',KEYS[1]) or '0'); local b=tonumber(redis.call('GET',KEYS[2]) or '0'); if a>=tonumber(ARGV[1]) or b>=tonumber(ARGV[2]) then return 0 end; redis.call('INCR',KEYS[1]); redis.call('EXPIRE',KEYS[1],tonumber(ARGV[3])); redis.call('INCR',KEYS[2]); redis.call('EXPIRE',KEYS[2],tonumber(ARGV[4])); return 1`;
+function envInt(k,d,min,max){const n=Number(process.env[k]);return Number.isInteger(n)&&n>=min&&n<=max?n:d}
+function hash(s){return crypto.createHmac('sha256',process.env.DATA4LIBRARY_API_KEY||'').update(s).digest('hex')}
+function day(){return new Date(Date.now()+9*3600000).toISOString().slice(0,10)}
+function err(status,message){return Object.assign(new Error(message),{status})}
+function mode(){if(process.env.UPSTASH_REDIS_REST_URL&&process.env.UPSTASH_REDIS_REST_TOKEN)return 'redis';if(process.env.RATE_LIMIT_MODE==='memory')return 'memory';throw err(503,'조회 보호 설정이 아직 완료되지 않았습니다. 운영자에게 문의해 주세요.')}
+async function redis(args){let r=await fetch(process.env.UPSTASH_REDIS_REST_URL,{method:'POST',headers:{Authorization:'Bearer '+process.env.UPSTASH_REDIS_REST_TOKEN,'Content-Type':'application/json'},body:JSON.stringify(args),signal:AbortSignal.timeout(3000)});if(!r.ok)throw err(503,'조회 보호 서버 연결 실패');let x=await r.json();if(x.error)throw err(503,'조회 보호 서버 응답 오류');return x.result}
+function getMem(k){const x=mem.get(k);if(x&&x.expires>Date.now())return x.value;mem.delete(k);return null}
+function setMem(k,value,ttl){if(mem.size>=12000){for(const [k,x] of mem)if(x.expires<=Date.now())mem.delete(k);if(mem.size>=12000&&!mem.has(k))throw err(503,'일시적으로 조회가 혼잡합니다.')}mem.set(k,{value,expires:Date.now()+ttl*1000})}
+async function limit(m,a,b,la,lb,ta,tb){if(m==='redis')return Number(await redis(['EVAL',LIMIT_LUA,2,a,b,la,lb,ta,tb]))===1;let x=Number(getMem(a)||0),y=Number(getMem(b)||0);if(x>=la||y>=lb)return false;setMem(a,x+1,ta);setMem(b,y+1,tb);return true}
+function validated(q){const op=q.op;if(typeof op!=='string'||!Object.hasOwn(OPS,op))throw err(400,'지원하지 않는 조회입니다.');for(const k of Object.keys(q))if(k!=='op'&&!OPS[op].includes(k))throw err(400,'지원하지 않는 요청값입니다.');const p={};for(const k of OPS[op]){if(q[k]==null||q[k]==='')continue;const v=q[k];if(typeof v!=='string'||v.length>30)throw err(400,'잘못된 요청값입니다.');p[k]=v}if(op==='libSrch'){if(p.region&&!/^(11|21|22|23|24|25|26|29|31|32|33|34|35|36|37|38|39)$/.test(p.region))throw err(400,'지역 코드 오류');p.pageNo=p.pageNo||'1';p.pageSize=p.pageSize||'100';if(!/^[1-8]$/.test(p.pageNo)||p.pageSize!=='100')throw err(400,'도서관 검색 범위 오류')}
+if(op!=='libSrch'&&(!/^\d{1,12}$/.test(p.libCode||'')||!/^\d{13}$/.test(p.isbn13||'')))throw err(400,'도서관 코드와 ISBN을 확인하세요.');if(op==='itemSrch'){if((p.type&&p.type!=='ALL')||(p.pageNo&&p.pageNo!=='1')||(p.pageSize&&p.pageSize!=='100'))throw err(400,'청구기호 조회 범위 오류');Object.assign(p,{type:'ALL',pageNo:'1',pageSize:'100'})}return {op,p}}
+function scrub(x,key){if(Array.isArray(x))return x.map(v=>scrub(v,key));if(x&&typeof x==='object'){return Object.fromEntries(Object.entries(x).filter(([k])=>!['authkey','apikey','key','token'].includes(k.toLowerCase())).map(([k,v])=>[k,scrub(v,key)]))}return typeof x==='string'?x.split(key).join('[redacted]'):x}
+async function upstream(op,p,key){const u=new URL('https://data4library.kr/api/'+op);u.searchParams.set('authKey',key);u.searchParams.set('format','json');for(const [k,v] of Object.entries(p))u.searchParams.set(k,v);const r=await fetch(u,{signal:AbortSignal.timeout(9000),redirect:'error'});if(r.status===429)throw err(429,'정보나루 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.');if(!r.ok)throw err(502,'정보나루 연결 오류');const j=await r.json();if(!j||typeof j!=='object'||j.error||j.response?.error||!j.response)throw err(502,'정보나루 응답 오류');return scrub(j,key)}
+module.exports=async function handler(req,res){res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');const origin=req.headers.origin,allowed=process.env.ALLOWED_ORIGIN;const same=typeof origin==='string'&&origin===`https://${req.headers.host}`;if(origin&&origin!==allowed&&!same)return res.status(403).json({error:'허용되지 않은 출처'});if(allowed&&origin===allowed){res.setHeader('Access-Control-Allow-Origin',allowed);res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Methods','GET, OPTIONS')}if(req.method==='OPTIONS')return res.status(204).end();if(req.method!=='GET'){res.setHeader('Allow','GET, OPTIONS');return res.status(405).json({error:'GET only'})}
+try{const {op,p}=validated(req.query||{}),key=process.env.DATA4LIBRARY_API_KEY;if(!key)throw err(503,'서버 API 키 설정 필요');const m=mode();const ip=String(req.headers['x-vercel-forwarded-for']||req.socket?.remoteAddress||'unknown').split(',')[0].trim();const id=hash(ip),prefix='onmaru:v10:'+hash('namespace').slice(0,16)+':',minute=Math.floor(Date.now()/60000),date=day();if(!await limit(m,prefix+'ipminute:'+id+':'+minute,prefix+'ipday:'+id+':'+date,envInt('IP_MINUTE_LIMIT',30,1,300),envInt('IP_DAILY_LIMIT',300,1,10000),120,172800))throw err(429,'조회가 너무 많습니다. 잠시 후 다시 이용해 주세요.');const ck=prefix+'cache:'+hash(op+JSON.stringify(p));const ttl=process.env.ENABLE_API_CACHE==='1'?({libSrch:600,itemSrch:600,bookExist:60}[op]):0;
+if(ttl){const cached=m==='redis'?await redis(['GET',ck]):getMem(ck);if(cached)return res.status(200).json(typeof cached==='string'?JSON.parse(cached):cached)}
+let task=flight.get(ck);if(!task){task=(async()=>{if(!await limit(m,prefix+'globalday:'+date,prefix+'globalminute:'+minute,envInt('GLOBAL_DAILY_LIMIT',5000,1,30000),envInt('GLOBAL_MINUTE_LIMIT',120,1,1000),172800,120))throw err(429,'오늘 또는 현재 조회 한도에 도달했습니다. 잠시 후 다시 이용해 주세요.');const result=await upstream(op,p,key);if(ttl){if(m==='redis')await redis(['SET',ck,JSON.stringify(result),'EX',ttl]).catch(()=>{});else try{setMem(ck,result,ttl)}catch{}}return result})();flight.set(ck,task)}try{return res.status(200).json(await task)}finally{if(flight.get(ck)===task)flight.delete(ck)}
+}catch(e){const s=e.status||503;if(s===429)res.setHeader('Retry-After','60');return res.status(s).json({error:e.status?e.message:'조회 연결에 실패했습니다. 잠시 후 다시 시도해 주세요.'})}};
