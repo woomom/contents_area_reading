@@ -92,7 +92,7 @@ function mergeCatalog(p,replace=false){let m=new Map((replace?[]:db.catalog).map
 
 const DEFAULT_NOTICE={date:'',message:'교과 도서 목록을 이용해 보세요.'};
 let publicNotice={...DEFAULT_NOTICE};
-function noticeLines(){return `<li>${publicNotice.date?`<time class="notice-date">${esc(publicNotice.date)}</time>`:''}${esc(publicNotice.message)}</li><li>학년에 맞는 책을 찾아보세요.</li><li>독서 기록과 등록 도서관은 현재 기기·브라우저에 저장돼요. 같은 기기와 브라우저에서 계속 사용하시는 것을 추천드려요.</li>`}
+function noticeLines(){return `<li>${publicNotice.date?`<time class="notice-date">${esc(publicNotice.date)}</time>`:''}${esc(publicNotice.message)}</li><li>학년에 맞는 책을 찾아보세요.</li><li>독서 기록과 등록 도서관은 현재 기기·브라우저에 저장돼요. 같은 기기의 브라우저에서 계속 사용하시는 것을 추천드려요.</li>`}
 async function loadNotice(){if(location.protocol==='file:')return;try{let r=await fetch('./notice.json',{cache:'no-cache'});if(!r.ok)return;let x=await r.json();if(!x||typeof x.message!=='string'||!x.message.trim())return;publicNotice={date:typeof x.date==='string'?x.date.trim().slice(0,30):'',message:x.message.trim().slice(0,500)};let el=$('#publicNoticeLines');if(el)el.innerHTML=noticeLines()}catch{/* keep default notice */}}
 
 async function init(){
